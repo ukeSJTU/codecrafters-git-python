@@ -1,6 +1,7 @@
 import hashlib
 import os
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -199,6 +200,69 @@ def main():
         # /path/to/your_program.sh write-tree
         tree_sha = write_tree(".")
         print(tree_sha)
+    elif command == "commit-tree":
+        # /path/to/your_program.sh commit-tree <tree_sha> -p <commit_sha> -m <message>
+        tree_sha = sys.argv[2]
+
+        # Parse command line arguments
+        parent_sha = None
+        message = None
+
+        i = 3
+        while i < len(sys.argv):
+            if sys.argv[i] == "-p":
+                parent_sha = sys.argv[i + 1]
+                i += 2
+            elif sys.argv[i] == "-m":
+                message = sys.argv[i + 1]
+                i += 2
+            else:
+                i += 1
+
+        # Build commit object content
+        commit_content = f"tree {tree_sha}\n"
+
+        if parent_sha:
+            commit_content += f"parent {parent_sha}\n"
+
+        # Author and committer information (hardcoded as per requirements)
+        author_name = "John Doe"
+        author_email = "john@example.com"
+        timestamp = int(time.time())
+        timezone = "+0000"
+
+        author_line = f"author {author_name} <{author_email}> {timestamp} {timezone}\n"
+        committer_line = (
+            f"committer {author_name} <{author_email}> {timestamp} {timezone}\n"
+        )
+
+        commit_content += author_line
+        commit_content += committer_line
+        commit_content += "\n"  # Blank line before message
+
+        if message:
+            commit_content += message + "\n"
+
+        # Convert to bytes
+        commit_bytes = commit_content.encode("utf-8")
+
+        # Create commit object with header
+        header = f"commit {len(commit_bytes)}\0".encode("utf-8")
+        full_content = header + commit_bytes
+
+        # Calculate SHA-1 hash
+        sha1_hash = hashlib.sha1(full_content).hexdigest()
+
+        # Compress and store the commit object
+        compressed_content = zlib.compress(full_content)
+        object_dir = sha1_hash[:2]
+        object_file = sha1_hash[2:]
+        object_path = Path(".git") / "objects" / object_dir
+        object_path.mkdir(parents=True, exist_ok=True)
+        with open(object_path / object_file, "wb") as obj_file:
+            obj_file.write(compressed_content)
+
+        print(sha1_hash)
     else:
         raise RuntimeError(f"Unknown command #{command}")
 
