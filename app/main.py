@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import zlib
@@ -37,6 +38,30 @@ def main():
         else:
             print(f"Object {object_hash} not found", file=sys.stderr)
             sys.exit(1)
+    elif command == "hash-object":
+        # /path/to/your_program.sh hash-object -w hello.txt
+        file_path = sys.argv[3]
+        with open(file_path, "rb") as f:
+            file_content = f.read()
+
+        # Create the git object format
+        header = f"blob {len(file_content)}\0".encode("utf-8")
+        full_content = header + file_content
+
+        sha1_hash = hashlib.sha1(full_content).hexdigest()
+
+        # Compress the content
+        compressed_content = zlib.compress(full_content)
+
+        # Store the object in .git/objects
+        object_dir = sha1_hash[:2]
+        object_file = sha1_hash[2:]
+        object_path = Path(".git") / "objects" / object_dir
+        object_path.mkdir(parents=True, exist_ok=True)
+        with open(object_path / object_file, "wb") as obj_file:
+            obj_file.write(compressed_content)
+
+        print(sha1_hash)
 
     else:
         raise RuntimeError(f"Unknown command #{command}")
