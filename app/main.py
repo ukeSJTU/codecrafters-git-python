@@ -2,6 +2,8 @@ import hashlib
 import os
 import sys
 import time
+import urllib.parse
+import urllib.request
 import zlib
 from pathlib import Path
 
@@ -82,6 +84,244 @@ def write_tree(directory="."):
         obj_file.write(compressed_content)
 
     return sha1_hash
+
+
+def read_object(sha, git_dir=".git"):
+    """Read and decompress a git object, returning (type, content)."""
+    object_dir = sha[:2]
+    object_file = sha[2:]
+    object_path = Path(git_dir) / "objects" / object_dir / object_file
+
+    if not object_path.exists():
+        raise ValueError(f"Object {sha} not found")
+
+    compressed_content = object_path.read_bytes()
+    decompressed_content = zlib.decompress(compressed_content)
+
+    # Parse header
+    null_byte_index = decompressed_content.index(b"\x00")
+    header = decompressed_content[:null_byte_index].decode("utf-8")
+    obj_type, size = header.split(" ", 1)
+    content = decompressed_content[null_byte_index + 1 :]
+
+    return obj_type, content
+
+
+def checkout_tree(tree_sha, target_dir, git_dir=".git"):
+    """Recursively checkout a tree object to the target directory."""
+    obj_type, content = read_object(tree_sha, git_dir)
+
+    if obj_type != "tree":
+        raise ValueError(f"Expected tree object, got {obj_type}")
+
+    # Parse tree entries
+    pos = 0
+    while pos < len(content):
+        # Find null byte
+        null_pos = content.index(b"\x00", pos)
+
+        # Extract mode and name
+        mode_and_name = content[pos:null_pos].decode("utf-8")
+        mode, name = mode_and_name.split(" ", 1)
+
+        # Extract SHA
+        sha_bytes = content[null_pos + 1 : null_pos + 21]
+        sha = sha_bytes.hex()
+
+        # Create path
+        item_path = Path(target_dir) / name
+
+        if mode == "40000":  # Directory
+            item_path.mkdir(parents=True, exist_ok=True)
+            checkout_tree(sha, item_path, git_dir)
+        else:  # File
+            _, file_content = read_object(sha, git_dir)
+            item_path.write_bytes(file_content)
+            # Set permissions if needed
+            if mode == "100755":
+                os.chmod(item_path, 0o755)
+
+        pos = null_pos + 21
+
+
+def clone_repository(repo_url, target_dir):
+    """Clone a git repository from the given URL to the target directory."""
+    target_path = Path(target_dir)
+    target_path.mkdir(parents=True, exist_ok=True)
+
+    # Initialize git directory
+    git_dir = target_path / ".git"
+    git_dir.mkdir(exist_ok=True)
+    (git_dir / "objects").mkdir(exist_ok=True)
+    (git_dir / "refs").mkdir(exist_ok=True)
+
+    # Discover refs
+    refs_url = f"{repo_url}/info/refs?service=git-upload-pack"
+    print(f"Discovering refs from {refs_url}", file=sys.stderr)
+
+    with urllib.request.urlopen(refs_url) as response:
+        refs_data = response.read().decode("utf-8")
+
+    # Parse refs (pkt-line format)
+    lines = refs_data.strip().split("\n")
+    refs = {}
+    head_ref = None
+
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        # Remove pkt-line length prefix (first 4 chars)
+        if len(line) > 4:
+            line = line[4:]
+
+        # Parse ref line
+        parts = line.split("\x00")
+        if parts:
+            ref_info = parts[0].strip()
+            if ref_info:
+                tokens = ref_info.split()
+                if len(tokens) >= 2:
+                    sha, ref_name = tokens[0], tokens[1]
+                    refs[ref_name] = sha
+
+                    # Check for HEAD symref
+                    if len(parts) > 1 and "symref=HEAD:" in parts[1]:
+                        for cap in parts[1].split():
+                            if cap.startswith("symref=HEAD:"):
+                                head_ref = cap.split(":", 2)[2]
+
+    # Get HEAD commit SHA
+    if head_ref and head_ref in refs:
+        head_sha = refs[head_ref]
+    elif "HEAD" in refs:
+        head_sha = refs["HEAD"]
+    elif "refs/heads/main" in refs:
+        head_sha = refs["refs/heads/main"]
+    elif "refs/heads/master" in refs:
+        head_sha = refs["refs/heads/master"]
+    else:
+        raise ValueError("Could not determine HEAD commit")
+
+    print(f"HEAD commit: {head_sha}", file=sys.stderr)
+
+    # Request packfile
+    pack_url = f"{repo_url}/git-upload-pack"
+    want_line = f"0032want {head_sha}\n00000009done\n"
+
+    req = urllib.request.Request(
+        pack_url,
+        data=want_line.encode("utf-8"),
+        headers={"Content-Type": "application/x-git-upload-pack-request"},
+    )
+
+    with urllib.request.urlopen(req) as response:
+        pack_data = response.read()
+
+    # Skip NAK response if present
+    if pack_data.startswith(b"0008NAK\n"):
+        pack_data = pack_data[8:]
+
+    # Parse and unpack packfile
+    unpack_packfile(pack_data, git_dir)
+
+    # Update HEAD
+    if head_ref:
+        (git_dir / "HEAD").write_text(f"ref: {head_ref}\n")
+    else:
+        (git_dir / "HEAD").write_text(head_sha + "\n")
+
+    # Update refs
+    for ref_name, sha in refs.items():
+        if ref_name.startswith("refs/"):
+            ref_path = git_dir / ref_name
+            ref_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_path.write_text(sha + "\n")
+
+    # Checkout working tree
+    commit_type, commit_content = read_object(head_sha, str(git_dir))
+    if commit_type != "commit":
+        raise ValueError(f"Expected commit object, got {commit_type}")
+
+    # Extract tree SHA from commit
+    commit_lines = commit_content.decode("utf-8").split("\n")
+    tree_sha = None
+    for line in commit_lines:
+        if line.startswith("tree "):
+            tree_sha = line.split()[1]
+            break
+
+    if not tree_sha:
+        raise ValueError("Could not find tree in commit")
+
+    # Checkout the tree
+    checkout_tree(tree_sha, target_path, str(git_dir))
+
+    print(f"Cloned repository to {target_dir}", file=sys.stderr)
+
+
+def unpack_packfile(pack_data, git_dir):
+    """Unpack a git packfile and store objects."""
+    import struct
+
+    # Verify PACK signature
+    if pack_data[:4] != b"PACK":
+        raise ValueError("Invalid packfile signature")
+
+    version = struct.unpack(">I", pack_data[4:8])[0]
+    num_objects = struct.unpack(">I", pack_data[8:12])[0]
+
+    print(
+        f"Unpacking {num_objects} objects from packfile (version {version})",
+        file=sys.stderr,
+    )
+
+    pos = 12
+    for i in range(num_objects):
+        # Read object header
+        byte = pack_data[pos]
+        obj_type = (byte >> 4) & 0x07
+        size = byte & 0x0F
+        shift = 4
+        pos += 1
+
+        while byte & 0x80:
+            byte = pack_data[pos]
+            size |= (byte & 0x7F) << shift
+            shift += 7
+            pos += 1
+
+        # Read compressed data (find it by decompressing)
+        # We'll try to decompress starting from current position
+        decompressor = zlib.decompressobj()
+        decompressed = b""
+
+        while len(decompressed) < size:
+            try:
+                chunk = decompressor.decompress(pack_data[pos : pos + 1])
+                decompressed += chunk
+                pos += 1
+            except Exception:
+                pos += 1
+                if pos >= len(pack_data):
+                    break
+
+        # Determine object type name
+        type_map = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
+        obj_type_name = type_map.get(obj_type, "unknown")
+
+        if obj_type_name == "unknown":
+            continue
+
+        # Create git object
+        header = f"{obj_type_name} {len(decompressed)}\0".encode("utf-8")
+        full_content = header + decompressed
+        sha = hashlib.sha1(full_content).hexdigest()
+
+        # Store object
+        compressed = zlib.compress(full_content)
+        obj_dir = Path(git_dir) / "objects" / sha[:2]
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        (obj_dir / sha[2:]).write_bytes(compressed)
 
 
 def main():
@@ -263,6 +503,11 @@ def main():
             obj_file.write(compressed_content)
 
         print(sha1_hash)
+    elif command == "clone":
+        # /path/to/your_program.sh clone <repo_url> <target_dir>
+        repo_url = sys.argv[2]
+        target_dir = sys.argv[3]
+        clone_repository(repo_url, target_dir)
     else:
         raise RuntimeError(f"Unknown command #{command}")
 
