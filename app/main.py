@@ -184,11 +184,12 @@ def clone_repository(repo_url, target_dir):
                     sha, ref_name = tokens[0], tokens[1]
                     refs[ref_name] = sha
 
-                    # Check for HEAD symref
-                    if len(parts) > 1 and "symref=HEAD:" in parts[1]:
+                    # Check for HEAD symref in capabilities
+                    if len(parts) > 1:
                         for cap in parts[1].split():
                             if cap.startswith("symref=HEAD:"):
-                                head_ref = cap.split(":", 2)[2]
+                                # Format is "symref=HEAD:refs/heads/main"
+                                head_ref = cap.split("=", 1)[1].split(":", 1)[1]
 
     # Get HEAD commit SHA
     if head_ref and head_ref in refs:
