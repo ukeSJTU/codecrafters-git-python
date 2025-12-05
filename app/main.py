@@ -277,7 +277,11 @@ def unpack_packfile(pack_data, git_dir):
     )
 
     pos = 12
+
     for i in range(num_objects):
+        if pos >= len(pack_data) - 20:  # Leave room for checksum
+            break
+
         # Read object header
         byte = pack_data[pos]
         obj_type = (byte >> 4) & 0x07
@@ -286,25 +290,63 @@ def unpack_packfile(pack_data, git_dir):
         pos += 1
 
         while byte & 0x80:
+            if pos >= len(pack_data):
+                break
             byte = pack_data[pos]
             size |= (byte & 0x7F) << shift
             shift += 7
             pos += 1
 
-        # Read compressed data (find it by decompressing)
-        # We'll try to decompress starting from current position
+        # Handle deltified objects (types 6 and 7)
+        base_sha = None
+        if obj_type == 6:  # OFS_DELTA
+            # Read negative offset
+            offset_byte = pack_data[pos]
+            offset = offset_byte & 0x7F
+            pos += 1
+            while offset_byte & 0x80:
+                offset_byte = pack_data[pos]
+                offset = ((offset + 1) << 7) | (offset_byte & 0x7F)
+                pos += 1
+        elif obj_type == 7:  # REF_DELTA
+            # Read base object SHA (20 bytes)
+            base_sha = pack_data[pos : pos + 20].hex()
+            pos += 20
+
+        # Decompress object data using a larger buffer approach
         decompressor = zlib.decompressobj()
         decompressed = b""
 
-        while len(decompressed) < size:
+        # Decompress in larger chunks for efficiency
+        max_chunk_size = min(4096, len(pack_data) - pos)
+        while max_chunk_size > 0:
             try:
-                chunk = decompressor.decompress(pack_data[pos : pos + 1])
+                remaining_data = pack_data[pos : pos + max_chunk_size]
+                chunk = decompressor.decompress(remaining_data)
                 decompressed += chunk
-                pos += 1
-            except Exception:
-                pos += 1
-                if pos >= len(pack_data):
+
+                # Calculate how much input was consumed
+                consumed = max_chunk_size - len(decompressor.unused_data)
+                pos += consumed
+
+                # If there's unused data, we've finished this object
+                if decompressor.unused_data:
                     break
+
+                # Check if we're done
+                if decompressor.eof:
+                    break
+
+                # Prepare next chunk
+                max_chunk_size = min(4096, len(pack_data) - pos)
+            except zlib.error as e:
+                print(f"Decompression error at position {pos}: {e}", file=sys.stderr)
+                break
+
+        # For delta objects, we need to apply the delta
+        # For now, skip delta objects (type 6 and 7)
+        if obj_type in [6, 7]:
+            continue
 
         # Determine object type name
         type_map = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
