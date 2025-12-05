@@ -1,5 +1,7 @@
 import os
 import sys
+import zlib
+from pathlib import Path
 
 
 def main():
@@ -14,6 +16,28 @@ def main():
         with open(".git/HEAD", "w") as f:
             f.write("ref: refs/heads/main\n")
         print("Initialized git directory")
+    elif command == "cat-file":
+        # /path/to/your_program.sh cat-file -p 3b18e512dba79e4c8300dd08aeb37f8e728b8dad
+        object_hash = sys.argv[3]
+        object_dir = object_hash[:2]
+        object_file = object_hash[2:]
+        object_path = Path(".git") / "objects" / object_dir / object_file
+        if object_path.exists():
+            # Read and decompress the object
+            compressed_content = object_path.read_bytes()
+            decompressed_content = zlib.decompress(compressed_content)
+
+            # Git objects have format: "blob <size>\0<content>"
+            # Split at the null byte to separate header from content
+            null_byte_index = decompressed_content.index(b"\x00")
+            content = decompressed_content[null_byte_index + 1 :]
+
+            # Print the content (decode to string if it's text)
+            print(content.decode("utf-8"), end="")
+        else:
+            print(f"Object {object_hash} not found", file=sys.stderr)
+            sys.exit(1)
+
     else:
         raise RuntimeError(f"Unknown command #{command}")
 
