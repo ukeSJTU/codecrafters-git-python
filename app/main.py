@@ -62,7 +62,61 @@ def main():
             obj_file.write(compressed_content)
 
         print(sha1_hash)
+    elif command == "ls-tree":
+        # /path/to/your_program.sh ls-tree --name-only <tree_sha>
+        name_only = "--name-only" in sys.argv
+        tree_hash = sys.argv[-1]  # Last argument is the tree hash
 
+        # Read the tree object
+        object_dir = tree_hash[:2]
+        object_file = tree_hash[2:]
+        object_path = Path(".git") / "objects" / object_dir / object_file
+
+        if not object_path.exists():
+            print(f"Tree object {tree_hash} not found", file=sys.stderr)
+            sys.exit(1)
+
+        # Decompress the tree object
+        compressed_content = object_path.read_bytes()
+        decompressed_content = zlib.decompress(compressed_content)
+
+        # Parse the tree object header: "tree <size>\0"
+        null_byte_index = decompressed_content.index(b"\x00")
+        header = decompressed_content[:null_byte_index].decode("utf-8")
+
+        # Verify it's a tree object
+        if not header.startswith("tree "):
+            print(f"Object {tree_hash} is not a tree", file=sys.stderr)
+            sys.exit(1)
+
+        # Parse entries after the header
+        entries_data = decompressed_content[null_byte_index + 1 :]
+        entries = []
+
+        pos = 0
+        while pos < len(entries_data):
+            # Find the null byte that separates mode+name from SHA
+            null_pos = entries_data.index(b"\x00", pos)
+
+            # Extract mode and name
+            mode_and_name = entries_data[pos:null_pos].decode("utf-8")
+            mode, name = mode_and_name.split(" ", 1)
+
+            # Extract the 20-byte SHA (comes right after the null byte)
+            sha_bytes = entries_data[null_pos + 1 : null_pos + 21]
+            sha_hex = sha_bytes.hex()
+
+            entries.append({"mode": mode, "name": name, "sha": sha_hex})
+
+            # Move position past this entry
+            pos = null_pos + 21
+
+        # Print entries (they're already sorted in the tree object)
+        for entry in entries:
+            if name_only:
+                print(entry["name"])
+            else:
+                print(f"{entry['mode']} {entry['name']} {entry['sha']}")
     else:
         raise RuntimeError(f"Unknown command #{command}")
 
